@@ -148,3 +148,12 @@ the hashes and the key too.
 
 The action registers a problem matcher, so errors of `rattle`, `rattle-try` and `rattle-script` in any later step show
 on the lines they are about.
+
+## License and help
+
+The [PolyForm Small Business License 1.0.0](LICENSE): free for small companies as it defines them. A larger company needs a
+commercial license, from [license@andrii.net](mailto:license@andrii.net). This is source-available, not open source.
+
+- A bug: open an issue here. [Getting help](https://github.com/segments-rs/.github/blob/main/SUPPORT.md) has the rest.
+- A security problem: report it privately, as the
+  [security policy](https://github.com/segments-rs/.github/blob/main/SECURITY.md) says.
