@@ -1,0 +1,245 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 Andrii Co.
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#
+# The steps of setup-rattle (action.yml):
+#   setup.sh plan      checks the runner, and says which file to install, with its SHA-256, and where
+#   setup.sh install   downloads it unless the cache had it, checks it, unpacks it and puts it on the PATH
+#
+# What it trusts: the hashes in releases.tsv and the key in release.gpg, which come with the action, so a workflow
+# that pins the action by its commit pins them too. It trusts neither the server, a mirror nor GitHub's cache.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Where segments.rs's Docker images have the release; tests set another.
+IMAGE_DIR=${RATTLE_IMAGE_DIR:-/opt/rattle}
+# The key's fingerprint, as https://segments.rs/keys shows it.
+RELEASE_FPR=E9544B154F39D88C08FA56B2A0414659C0DE5EA1
+
+die() { echo "::error title=setup-rattle::$*"; exit 1; }
+output() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+get() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused -o "$2" "$1"; }
+
+file_of() {
+    case $2 in
+        proofs) echo "rattle-$1-x86_64-linux.tar.gz" ;;
+        script) echo "rattle-$1-x86_64-linux-slim.tar.gz" ;;
+    esac
+}
+listed() { awk -F '\t' -v v="$1" -v p="$2" '!/^#/ && $1 == v && $2 == p {print $3; exit}' "$here/releases.tsv"; }
+
+# The SHA-256 of a release that releases.tsv doesn't have: from its SHA256SUMS, if our key signed that.
+signed_sum() {
+    command -v gpgv >/dev/null || die "release $1 is newer than this action, and checking its signature needs gpgv: install gnupg, or use a newer version of the action"
+    local t status sum
+    t=$(mktemp -d)
+    get "$INPUT_MIRROR/$1/SHA256SUMS" "$t/SHA256SUMS" && get "$INPUT_MIRROR/$1/SHA256SUMS.asc" "$t/SHA256SUMS.asc" ||
+        die "there is no release $1 at $INPUT_MIRROR"
+    status=$(gpgv --status-fd 1 --keyring "$here/release.gpg" "$t/SHA256SUMS.asc" "$t/SHA256SUMS" 2>/dev/null) &&
+        grep -q "^\[GNUPG:\] VALIDSIG .* $RELEASE_FPR\$" <<< "$status" ||
+        die "release $1 isn't signed by Andrii Co.'s release key, $RELEASE_FPR"
+    sum=$(awk -v f="$2" '$2 == f || $2 == "*" f {print $1}' "$t/SHA256SUMS")
+    rm -rf "$t"
+    echo "$sum"
+}
+
+# A switch's value: true or false, in any case, and nothing else.
+switch() {
+    case ${2,,} in
+        true | false) ;;
+        *) die "$1 is true or false, not '$2'" ;;
+    esac
+}
+
+# Options that only a switch reads, given without it, would be passed over without a word.
+unused() {
+    local switch=$1 name value default
+    shift
+    while [ $# -ge 3 ]; do
+        name=$1 value=$2 default=$3
+        shift 3
+        [ "${value,,}" = "${default,,}" ] || die "$name is for $switch, which is off: set $switch: true, or leave $name out"
+    done
+}
+
+# The profile, if none is given: proofs for prove or proved scripts, the small download for scripts alone, unless one
+# of them asks to be proved in its header. Never the small one where an earlier step installed the whole release.
+choose_profile() {
+    local prove=${INPUT_PROVE,,} check=${INPUT_CHECK_SCRIPTS,,} proved=${INPUT_SCRIPTS_PROVED,,} asks
+    [ -z "$INPUT_PROFILE" ] || return 0
+    if [ "$prove" = true ] || [ "$proved" = true ] || [ "$check" != true ]; then
+        INPUT_PROFILE=proofs
+        return 0
+    fi
+    INPUT_PROFILE=script
+    if git -C "$GITHUB_WORKSPACE" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+        asks=$(INPUT_FILES=${INPUT_SCRIPTS:-} bash "$here/check.sh" list "$RUNNER_TEMP/setup-rattle.scripts" | tail -n 1) || asks=no
+        if [ "$asks" = yes ]; then
+            INPUT_PROFILE=proofs
+            echo "A script asks to be proved in its header (mode = \"proved\"), so the whole release is installed"
+        fi
+    fi
+    if [ "$INPUT_PROFILE" = script ] && [ -n "${RATTLE_BUNDLE:-}" ] && [ -x "$RATTLE_BUNDLE/bin/bazel" ]; then
+        INPUT_PROFILE=proofs
+        echo "The whole release is installed already, so it is kept"
+    fi
+}
+
+plan() {
+    local s
+    for s in prove check-scripts cache test allow-unproved recheck-library scripts-proved require-signature paranoid; do
+        local var=INPUT_${s//-/_}
+        var=${var^^}
+        switch "$s" "${!var:-false}"
+    done
+    [ "${INPUT_PROVE,,}" = true ] || unused prove targets "${INPUT_TARGETS:-//...}" //... working-directory \
+        "${INPUT_WORKING_DIRECTORY:-.}" . test "${INPUT_TEST:-true}" true allow-unproved "${INPUT_ALLOW_UNPROVED:-false}" false \
+        recheck-library "${INPUT_RECHECK_LIBRARY:-false}" false bazel-args "${INPUT_BAZEL_ARGS:-}" ""
+    [ "${INPUT_CHECK_SCRIPTS,,}" = true ] || unused check-scripts scripts "${INPUT_SCRIPTS:-}" "" \
+        scripts-proved "${INPUT_SCRIPTS_PROVED:-false}" false require-signature "${INPUT_REQUIRE_SIGNATURE:-false}" false \
+        paranoid "${INPUT_PARANOID:-false}" false trust-keys "${INPUT_TRUST_KEYS:-}" "" key-files "${INPUT_KEY_FILES:-}" "" \
+        key-text "${INPUT_KEY_TEXT:-}" "" key-urls "${INPUT_KEY_URLS:-}" "" key-emails "${INPUT_KEY_EMAILS:-}" "" \
+        key-github-users "${INPUT_KEY_GITHUB_USERS:-}" "" key-dns "${INPUT_KEY_DNS:-}" "" key-servers "${INPUT_KEY_SERVERS:-}" "" \
+        trust "${INPUT_TRUST:-}" ""
+    if [ "${RUNNER_OS:-}" != Linux ] || [ "${RUNNER_ARCH:-}" != X64 ]; then
+        die "Rattle runs only on x86-64 Linux, and this runner is ${RUNNER_OS:-unknown} ${RUNNER_ARCH:-}. Use runs-on: ubuntu-latest."
+    fi
+    local flags f missing=
+    flags=$(grep -m1 '^flags' /proc/cpuinfo || true)
+    for f in avx avx2 bmi1 bmi2 f16c fma abm movbe xsave; do
+        case " $flags " in *" $f "*) ;; *) missing="$missing $f" ;; esac
+    done
+    [ -z "$missing" ] || die "Rattle's programs need an x86-64-v3 processor, and this runner's lacks:$missing"
+
+    choose_profile
+    case $INPUT_PROFILE in
+        proofs | script) ;;
+        *) die "profile is proofs or script, not '$INPUT_PROFILE'" ;;
+    esac
+    output profile "$INPUT_PROFILE"
+    # Bazel and the recorded proofs are only in the whole release.
+    [ "${INPUT_PROVE,,}" != true ] || [ "$INPUT_PROFILE" = proofs ] ||
+        die "prove: true needs profile: proofs (or no profile), since profile: script has no Bazel and no recorded proofs"
+    INPUT_MIRROR=${INPUT_MIRROR%/}
+    [[ $INPUT_MIRROR =~ ^https://[A-Za-z0-9._:/-]+$ ]] || die "mirror has to be an https:// address"
+
+    local version=$INPUT_VERSION
+    if [ -z "$version" ]; then
+        version=$(awk -F '\t' -v p="$INPUT_PROFILE" '!/^#/ && $2 == p {print $1; exit}' "$here/releases.tsv")
+        [ -n "$version" ] || die "this version of the action lists no release with profile: $INPUT_PROFILE yet"
+    fi
+    [[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "'$version' isn't a release, such as 2026.12.17"
+
+    local file sum how
+    file=$(file_of "$version" "$INPUT_PROFILE")
+    sum=$(listed "$version" "$INPUT_PROFILE")
+    how="its hash is in this action"
+    if [ -z "$sum" ] && grep -q "^$version"$'\t' "$here/releases.tsv"; then
+        die "release $version has no profile: $INPUT_PROFILE. Its small download, with rattle-script, came with the release after 2026.12.17."
+    elif [ -z "$sum" ]; then
+        sum=$(signed_sum "$version" "$file") || { echo "$sum"; exit 1; }
+        how="its hash is signed by $RELEASE_FPR"
+    fi
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "release $version has no $file"
+
+    local dir=$RUNNER_TOOL_CACHE/rattle/$version-$INPUT_PROFILE/x64
+    output version "$version"
+    # In one of segments.rs's Docker images (container: dist.segments.rs/rattle), the release is in /opt/rattle: its
+    # SHA256SUMS must be the one releases.tsv lists for the version, and the compiler and Bazel must match it. Then
+    # nothing is downloaded or cached.
+    local tree
+    tree=$(listed "$version" tree)
+    if [ -n "$tree" ] && [ -f "$IMAGE_DIR/SHA256SUMS" ] && [ "$(sha256sum < "$IMAGE_DIR/SHA256SUMS" | cut -c1-64)" = "$tree" ] &&
+        { [ "$INPUT_PROFILE" = script ] || [ -x "$IMAGE_DIR/bin/bazel" ]; }; then
+        (cd "$IMAGE_DIR" && grep -E '  \./(src/rattle/build/rattle|bin/[a-z-]+)$' SHA256SUMS | sha256sum -c --quiet -) ||
+            die "$IMAGE_DIR has release $version's list of files, but its programs don't match it"
+        output sha256 "$tree"
+        output dir "$IMAGE_DIR"
+        output installed true
+        output image true
+        echo "Rattle $version is in this container's image already, at $IMAGE_DIR: nothing to download"
+        return
+    fi
+    output sha256 "$sum"
+    output url "$INPUT_MIRROR/$version/$file"
+    output archive "$RUNNER_TEMP/$file"
+    output dir "$dir"
+    output key "setup-rattle-$version-$INPUT_PROFILE-${sum:0:16}"
+    # A self-hosted runner keeps its tools between jobs.
+    if [ "$(cat "$dir.complete" 2>/dev/null)" = "$sum" ]; then
+        output installed true
+        echo "Rattle $version ($INPUT_PROFILE) is on this runner already"
+    else
+        output installed false
+        echo "Rattle $version ($INPUT_PROFILE): $file, sha256 $sum ($how)"
+        [ ! -f "$IMAGE_DIR/RELEASE" ] || echo "::notice title=setup-rattle::this container's image has $(cut -d' ' -f1 "$IMAGE_DIR/RELEASE"), not release $version with profile: $INPUT_PROFILE, so $version is downloaded"
+    fi
+}
+
+is_right() { [ -f "$1" ] && [ "$(sha256sum < "$1" | cut -c1-64)" = "$RATTLE_SHA256" ]; }
+
+unpack() {
+    local need=300
+    [ "$RATTLE_PROFILE" = script ] || need=5300
+    mkdir -p "$(dirname "$RATTLE_DIR")"
+    local free
+    free=$(df -Pm "$(dirname "$RATTLE_DIR")" | awk 'NR == 2 {print $4}')
+    [ "$free" -ge "$need" ] || die "this runner has $free MB of free disk, and Rattle needs $need MB to install with profile: $RATTLE_PROFILE"
+
+    if is_right "$RATTLE_ARCHIVE"; then
+        echo "The download came from the cache, and its hash is right"
+    else
+        [ ! -f "$RATTLE_ARCHIVE" ] || echo "::warning title=setup-rattle::the cached download has the wrong hash, so it is downloaded again"
+        get "$RATTLE_URL" "$RATTLE_ARCHIVE" || die "can't download $RATTLE_URL"
+        is_right "$RATTLE_ARCHIVE" || { rm -f "$RATTLE_ARCHIVE"; die "$RATTLE_URL doesn't have the SHA-256 $RATTLE_SHA256, so it wasn't installed"; }
+    fi
+    rm -rf "$RATTLE_DIR" "$RATTLE_DIR.complete"
+    mkdir -p "$RATTLE_DIR"
+    tar -xzf "$RATTLE_ARCHIVE" -C "$RATTLE_DIR" --strip-components=1 || die "can't unpack the download"
+    # The commands, by the names that install.sh gives them: Bazel 9.3.1 is rattle-bazel.
+    mkdir "$RATTLE_DIR/path"
+    local b
+    for b in rattle antt antt-core rattle-new rattle-try rattlings rattle-script rattle-script-signed seg; do
+        [ ! -e "$RATTLE_DIR/bin/$b" ] || ln -s "../bin/$b" "$RATTLE_DIR/path/$b"
+    done
+    [ ! -e "$RATTLE_DIR/bin/bazel" ] || ln -s ../bin/bazel "$RATTLE_DIR/path/rattle-bazel"
+    echo "$RATTLE_SHA256" > "$RATTLE_DIR.complete"
+}
+
+install() {
+    if [ "${RATTLE_IMAGE:-}" = true ]; then
+        # The image's PATH has the release already, and in front of it the bazel that starts a first project warm.
+        # GitHub gives a job's container another HOME, so rattle-script would miss the image's warm builds: point it
+        # at them, where they are the job's own (root's).
+        if [ "$(id -u)" = 0 ] && [ "$HOME" != /root ] && [ -z "${XDG_CACHE_HOME:-}" ] && [ -O /root/.cache/rattle-script ]; then
+            echo "XDG_CACHE_HOME=/root/.cache" >> "$GITHUB_ENV"
+        fi
+        # prove runs Bazel as rattle-bazel, the name install.sh gives it; the image calls it bazel.
+        if ! command -v rattle-bazel > /dev/null && command -v bazel > /dev/null; then
+            mkdir -p "$RUNNER_TEMP/setup-rattle-path"
+            ln -sf "$(command -v bazel)" "$RUNNER_TEMP/setup-rattle-path/rattle-bazel"
+            echo "$RUNNER_TEMP/setup-rattle-path" >> "$GITHUB_PATH"
+        fi
+    else
+        [ "$(cat "$RATTLE_DIR.complete" 2>/dev/null)" = "$RATTLE_SHA256" ] || unpack
+        echo "$RATTLE_DIR/path" >> "$GITHUB_PATH"
+    fi
+    echo "RATTLE_BUNDLE=$RATTLE_DIR" >> "$GITHUB_ENV"
+    output compiler-sha256 "$(sha256sum < "$RATTLE_DIR/src/rattle/build/rattle" | cut -c1-64)"
+    # Rattle's errors then show on the lines of a pull request, whichever step prints them.
+    echo "::add-matcher::$here/problem-matcher.json"
+    if [ "$RATTLE_PROFILE" = proofs ]; then
+        command -v gcc >/dev/null || echo "::warning title=setup-rattle::there is no gcc here: Bazel stops without a C compiler"
+        local gib
+        gib=$(($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1048576))
+        [ "$gib" -ge 14 ] || echo "::notice title=setup-rattle::this runner has $gib GiB of memory. Proofs of larger crates need 16 GiB."
+    fi
+    echo "Installed $(cat "$RATTLE_DIR/RELEASE")"
+}
+
+case ${1:-} in
+    plan) plan ;;
+    install) install ;;
+    *) echo "usage: setup.sh plan | install" >&2; exit 2 ;;
+esac

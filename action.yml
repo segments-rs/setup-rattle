@@ -1,0 +1,322 @@
+# SPDX-FileCopyrightText: 2026 Andrii Co.
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: Setup Rattle by segments.rs
+description: Install a pinned Rattle release from segments.rs, checked by hash or signature, for proved builds or for scripts.
+author: Andrii Co.
+branding:
+  icon: check-circle
+  color: orange
+
+# The inputs after mirror are those of segments-rs/prove-rattle and segments-rs/check-rattle-scripts, with the same
+# defaults and texts after "For prove." or "For check-scripts." (actions/publish.sh checks it). Their steps are this
+# action's own, from the same scripts, so one tag of this repository pins all of it.
+inputs:
+  version:
+    description: The release to install, such as 2026.12.17. The default is the newest one that this version of the action lists.
+    default: ""
+  profile:
+    description: "proofs: the whole release, for proved builds. script: a small download with rattle-script and rattle-try, for builds without proofs. Empty: script when only check-scripts asks for Rattle and no script asks to be proved, proofs otherwise."
+    default: ""
+  cache:
+    description: Keep the download in GitHub's cache, and for prove and check-scripts what they keep there. A download's hash is checked on every use, so the cache isn't trusted.
+    default: "true"
+  mirror:
+    description: Where the releases are, if not on dist.segments.rs. A mirror isn't trusted either.
+    default: https://dist.segments.rs
+  prove:
+    description: Then prove and test the project, as segments-rs/prove-rattle does.
+    default: "false"
+  targets:
+    description: For prove. The Bazel targets to prove, separated by spaces.
+    default: //...
+  working-directory:
+    description: For prove. The project's folder, which has MODULE.bazel.
+    default: .
+  test:
+    description: For prove. Also run the tests of those targets.
+    default: "true"
+  allow-unproved:
+    description: "For prove. Pass even if something that was built, or a crate below it, has proved = False or unproved modules. They are listed either way."
+    default: "false"
+  recheck-library:
+    description: For prove. Check the proofs of Rattle's logic and standard library too, in place of taking the release's recorded results. It takes about 25 minutes and needs 16 GB of memory, so it suits a scheduled run.
+    default: "false"
+  bazel-args:
+    description: For prove. More options for Bazel, separated by spaces.
+    default: ""
+  check-scripts:
+    description: Then check and build the repository's rattle-script files, as segments-rs/check-rattle-scripts does. Runs none of them.
+    default: "false"
+  scripts:
+    description: "For check-scripts. The scripts, as git pathspecs separated by spaces, such as `tools/*.rt :!tools/old`. The default is every tracked file with rattle-script in its #! line or a rattle-script header."
+    default: ""
+  scripts-proved:
+    description: "For check-scripts. Prove every script, whatever its header says. Needs setup-rattle with profile: proofs."
+    default: "false"
+  require-signature:
+    description: For check-scripts. Refuse a script that isn't signed by a trusted key.
+    default: "false"
+  paranoid:
+    description: "For check-scripts. Hash each cached build again, and build it afresh if it isn't what was built. That catches a build damaged in the cache, not one changed by whoever can write to it: for that, set cache: false."
+    default: "false"
+  trust-keys:
+    description: "For check-scripts. Fingerprints of the keys whose signatures to trust, besides segments.rs's own, one per line, or any: every key that the sources below other than key-servers give. Empty: the keys of key-files and key-text, as the sources on the network need fingerprints or any."
+    default: ""
+  key-files:
+    description: For check-scripts. Key files in the repository, one per line, binary or ASCII-armored. NIST P-384 OpenPGP keys with a signing subkey, as rattle-script wants them.
+    default: ""
+  key-text:
+    description: For check-scripts. ASCII-armored public keys, such as a repository variable's value.
+    default: ""
+  key-urls:
+    description: For check-scripts. https:// addresses of key files, one per line.
+    default: ""
+  key-emails:
+    description: For check-scripts. Email addresses, one per line, looked up in their domain's Web Key Directory.
+    default: ""
+  key-github-users:
+    description: For check-scripts. GitHub accounts, one per line, whose registered GPG keys to take.
+    default: ""
+  key-dns:
+    description: For check-scripts. Email addresses, one per line, looked up as OPENPGPKEY records (RFC 7929) that a resolver validated with DNSSEC.
+    default: ""
+  key-servers:
+    description: For check-scripts. https:// keyservers, one per line, asked for the fingerprints in trust-keys, which they need. Such as https://keys.openpgp.org.
+    default: ""
+  trust:
+    description: For check-scripts. The earlier name of key-files, its names separated by spaces or lines.
+    default: ""
+
+outputs:
+  version:
+    description: The release that was installed.
+    value: ${{ steps.plan.outputs.version }}
+  path:
+    description: The release's folder.
+    value: ${{ steps.plan.outputs.dir }}
+  sha256:
+    description: The SHA-256 that the download was checked against.
+    value: ${{ steps.plan.outputs.sha256 }}
+  compiler-sha256:
+    description: The SHA-256 of the compiler, as https://segments.rs/rebuild lists it.
+    value: ${{ steps.install.outputs.compiler-sha256 }}
+  cache-hit:
+    description: "true if the download came from GitHub's cache."
+    value: ${{ steps.restore.outputs.cache-hit || 'false' }}
+  profile:
+    description: The profile that was installed, proofs or script.
+    value: ${{ steps.plan.outputs.profile }}
+  result:
+    description: "For prove. proved, unproved (it was built, but not all of it is proved) or failed."
+    value: ${{ steps.prove.outputs.result }}
+  proved:
+    description: For prove. How many of the project's crates were proved.
+    value: ${{ steps.prove.outputs.proved }}
+  unproved:
+    description: "For prove. The targets that aren't wholly proved, one to a line."
+    value: ${{ steps.prove.outputs.unproved }}
+  axioms:
+    description: "For prove. The axioms that the programs' verdicts depend on, one to a line."
+    value: ${{ steps.prove.outputs.axioms }}
+  checked:
+    description: For check-scripts. How many scripts were checked.
+    value: ${{ steps.check.outputs.checked }}
+  failed:
+    description: For check-scripts. The scripts that failed, one to a line.
+    value: ${{ steps.check.outputs.failed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner, and choose the release
+      id: plan
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_MIRROR: ${{ inputs.mirror }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_PROVE: ${{ inputs.prove }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_TEST: ${{ inputs.test }}
+        INPUT_ALLOW_UNPROVED: ${{ inputs.allow-unproved }}
+        INPUT_RECHECK_LIBRARY: ${{ inputs.recheck-library }}
+        INPUT_BAZEL_ARGS: ${{ inputs.bazel-args }}
+        INPUT_CHECK_SCRIPTS: ${{ inputs.check-scripts }}
+        INPUT_SCRIPTS: ${{ inputs.scripts }}
+        INPUT_SCRIPTS_PROVED: ${{ inputs.scripts-proved }}
+        INPUT_REQUIRE_SIGNATURE: ${{ inputs.require-signature }}
+        INPUT_PARANOID: ${{ inputs.paranoid }}
+        INPUT_TRUST_KEYS: ${{ inputs.trust-keys }}
+        INPUT_KEY_FILES: ${{ inputs.key-files }}
+        INPUT_KEY_TEXT: ${{ inputs.key-text }}
+        INPUT_KEY_URLS: ${{ inputs.key-urls }}
+        INPUT_KEY_EMAILS: ${{ inputs.key-emails }}
+        INPUT_KEY_GITHUB_USERS: ${{ inputs.key-github-users }}
+        INPUT_KEY_DNS: ${{ inputs.key-dns }}
+        INPUT_KEY_SERVERS: ${{ inputs.key-servers }}
+        INPUT_TRUST: ${{ inputs.trust }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" plan
+
+    - name: Look for the download in the cache
+      id: restore
+      if: ${{ inputs.cache == 'true' && steps.plan.outputs.installed != 'true' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.archive }}
+        key: ${{ steps.plan.outputs.key }}
+
+    - name: Install Rattle
+      id: install
+      shell: bash
+      env:
+        RATTLE_DIR: ${{ steps.plan.outputs.dir }}
+        RATTLE_ARCHIVE: ${{ steps.plan.outputs.archive }}
+        RATTLE_SHA256: ${{ steps.plan.outputs.sha256 }}
+        RATTLE_URL: ${{ steps.plan.outputs.url }}
+        RATTLE_PROFILE: ${{ steps.plan.outputs.profile }}
+        RATTLE_IMAGE: ${{ steps.plan.outputs.image }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh" install
+
+    - name: Keep the download in the cache
+      if: ${{ inputs.cache == 'true' && steps.plan.outputs.installed != 'true' && steps.restore.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.archive }}
+        key: ${{ steps.plan.outputs.key }}
+
+    - name: Remove the download
+      if: ${{ always() && steps.plan.outputs.archive != '' }}
+      shell: bash
+      env:
+        RATTLE_ARCHIVE: ${{ steps.plan.outputs.archive }}
+      run: rm -f -- "$RATTLE_ARCHIVE"
+
+    # prove: prove-rattle's steps (actions/prove-rattle/action.yml), from the same prove.sh.
+    - name: Look at the project
+      id: prove-plan
+      if: ${{ inputs.prove == 'true' }}
+      shell: bash
+      env:
+        INPUT_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_TEST: ${{ inputs.test }}
+        INPUT_ALLOW_UNPROVED: ${{ inputs.allow-unproved }}
+        INPUT_RECHECK: ${{ inputs.recheck-library }}
+        INPUT_CACHE: ${{ inputs.cache }}
+      run: bash "$GITHUB_ACTION_PATH/prove.sh" plan
+
+    - name: Look for Bazel's downloads in the cache
+      id: prove-downloads
+      if: ${{ inputs.prove == 'true' && inputs.cache == 'true' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prove-plan.outputs.downloads }}
+        key: ${{ steps.prove-plan.outputs.downloads-key }}
+        restore-keys: ${{ steps.prove-plan.outputs.downloads-prefix }}
+
+    - name: Look for earlier proofs in the cache
+      id: prove-proofs
+      if: ${{ inputs.prove == 'true' && inputs.cache == 'true' && inputs.recheck-library != 'true' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prove-plan.outputs.proofs }}
+        key: ${{ steps.prove-plan.outputs.proofs-key }}
+        restore-keys: ${{ steps.prove-plan.outputs.proofs-prefix }}
+
+    - name: Prove
+      id: prove
+      if: ${{ inputs.prove == 'true' }}
+      shell: bash
+      env:
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_TEST: ${{ inputs.test }}
+        INPUT_ALLOW_UNPROVED: ${{ inputs.allow-unproved }}
+        INPUT_RECHECK: ${{ inputs.recheck-library }}
+        INPUT_BAZEL_ARGS: ${{ inputs.bazel-args }}
+        RATTLE_DOWNLOADS: ${{ steps.prove-plan.outputs.downloads }}
+        RATTLE_PROOFS: ${{ steps.prove-plan.outputs.proofs }}
+      run: bash "$GITHUB_ACTION_PATH/prove.sh" prove
+
+    - name: Keep Bazel's downloads
+      if: ${{ always() && inputs.prove == 'true' && inputs.cache == 'true' && steps.prove.outputs.ran == 'true' && steps.prove-downloads.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prove-plan.outputs.downloads }}
+        key: ${{ steps.prove-plan.outputs.downloads-key }}
+
+    - name: Keep the proofs
+      if: ${{ always() && inputs.prove == 'true' && inputs.cache == 'true' && inputs.recheck-library != 'true' && steps.prove.outputs.ran == 'true' && steps.prove-proofs.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prove-plan.outputs.proofs }}
+        key: ${{ steps.prove-plan.outputs.proofs-key }}
+
+    # check-scripts: check-rattle-scripts' steps (actions/check-rattle-scripts/action.yml), from the same check.sh. Also
+    # after a failed proof, so that one run reports both.
+    - name: Find the scripts
+      id: check-plan
+      if: ${{ !cancelled() && inputs.check-scripts == 'true' && steps.install.outcome == 'success' }}
+      shell: bash
+      env:
+        INPUT_FILES: ${{ inputs.scripts }}
+        INPUT_PROVED: ${{ inputs.scripts-proved }}
+        INPUT_REQUIRE_SIGNATURE: ${{ inputs.require-signature }}
+        INPUT_PARANOID: ${{ inputs.paranoid }}
+        INPUT_TRUST_KEYS: ${{ inputs.trust-keys }}
+        INPUT_KEY_SERVERS: ${{ inputs.key-servers }}
+        INPUT_CACHE: ${{ inputs.cache }}
+      run: bash "$GITHUB_ACTION_PATH/check.sh" plan
+
+    - name: Look for keys from keyservers in the cache
+      id: check-restore-keys
+      if: ${{ !cancelled() && steps.check-plan.outputs.keys_key != '' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.check-plan.outputs.keys_path }}
+        key: ${{ steps.check-plan.outputs.keys_key }}
+
+    - name: Look for earlier builds of the scripts in the cache
+      id: check-restore
+      if: ${{ !cancelled() && inputs.cache == 'true' && steps.check-plan.outcome == 'success' }}
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.check-plan.outputs.paths }}
+        key: ${{ steps.check-plan.outputs.key }}
+        restore-keys: ${{ steps.check-plan.outputs.prefix }}
+
+    - name: Check the scripts
+      id: check
+      if: ${{ !cancelled() && steps.check-plan.outcome == 'success' }}
+      shell: bash
+      env:
+        INPUT_PROVED: ${{ inputs.scripts-proved }}
+        INPUT_REQUIRE_SIGNATURE: ${{ inputs.require-signature }}
+        INPUT_PARANOID: ${{ inputs.paranoid }}
+        INPUT_TRUST: ${{ inputs.trust }}
+        INPUT_TRUST_KEYS: ${{ inputs.trust-keys }}
+        INPUT_KEY_FILES: ${{ inputs.key-files }}
+        INPUT_KEY_TEXT: ${{ inputs.key-text }}
+        INPUT_KEY_URLS: ${{ inputs.key-urls }}
+        INPUT_KEY_EMAILS: ${{ inputs.key-emails }}
+        INPUT_KEY_GITHUB_USERS: ${{ inputs.key-github-users }}
+        INPUT_KEY_DNS: ${{ inputs.key-dns }}
+        INPUT_KEY_SERVERS: ${{ inputs.key-servers }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        RATTLE_SCRIPTS: ${{ steps.check-plan.outputs.list }}
+      run: bash "$GITHUB_ACTION_PATH/check.sh" check
+
+    - name: Keep the builds of the scripts
+      if: ${{ always() && inputs.check-scripts == 'true' && inputs.cache == 'true' && steps.check.outputs.ran == 'true' && steps.check-restore.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.check-plan.outputs.paths }}
+        key: ${{ steps.check-plan.outputs.key }}
+
+    - name: Keep the keys from keyservers
+      if: ${{ always() && inputs.check-scripts == 'true' && steps.check.outputs.keys_new == 'true' && steps.check-restore-keys.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.check-plan.outputs.keys_path }}
+        key: ${{ steps.check-plan.outputs.keys_key }}

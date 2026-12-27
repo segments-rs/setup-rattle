@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Andrii Co.
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+# The releases that this action knows, newest first: version, profile, SHA-256 of the download.
+# add-release.sh adds a line for each file of a new release, and a `tree` line: the SHA-256 of the bundle's own
+# SHA256SUMS, by which setup-rattle knows the release in segments.rs's Docker images. A release that isn't here is taken only if its
+# SHA256SUMS carries the signature of the key in release.gpg.
+2026.12.25	proofs	ddb4904d9c303cb4b063138ec6f18a9054734b6d37b5042fe27b35add4587abe
+2026.12.25	script	2ec295143ba7eb2580d05eb6e4bfe777e7d586d1dad05f4efce70877135f5b96
+2026.12.25	tree	24641c1d241ecec45973e35cde4e2a2d8a0d07a8cac3abd2aa99ca3553cea30c
+2026.12.17	proofs	35146b69c36ebf85cb504b5754b54924bc74f71c5a6b4819c75385eb093f964d

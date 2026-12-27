@@ -1,0 +1,19 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "rattle",
+      "severity": "error",
+      "pattern": [
+        { "regexp": "^error: (.+)$", "message": 1 },
+        { "regexp": "^\\s*--> ([^/\\s].*):(\\d+):(\\d+)\\s*$", "file": 1, "line": 2, "column": 3 }
+      ]
+    },
+    {
+      "owner": "rattle-script",
+      "severity": "error",
+      "pattern": [
+        { "regexp": "^rattle-script: (.+?):(\\d+):(\\d+): (.+)$", "file": 1, "line": 2, "column": 3, "message": 4 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Andrii Co.
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#
+# This action on GitHub's own runners, as this commit has it (uses: ./): the slim download for scripts, the whole bundle
+# for a proved program, and prove and check-scripts in one step. tests/base64.rt uses a segment from segments.rs.
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  script:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - id: rattle
+        uses: ./
+        with:
+          profile: script
+      - run: |
+          printf 'fn main() {\n    println!("hello from rattle-script");\n}\n' > hello.rt
+          rattle-script hello.rt
+          ./tests/base64.rt
+          echo "release ${{ steps.rattle.outputs.version }}"
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./
+      - run: |
+          rattle-new hello && cd hello
+          rattle-bazel run :hello
+  one-step-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - id: rattle
+        uses: ./
+        with:
+          check-scripts: true
+      - run: |
+          test "${{ steps.rattle.outputs.profile }}" = script
+          test "${{ steps.rattle.outputs.checked }}" = 1
+          ! command -v rattle-bazel
+  one-step-prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # rattle-new comes with the whole release; the second step finds it installed and only proves.
+      - uses: ./
+      - run: rattle-new hello
+      - id: rattle
+        uses: ./
+        with:
+          prove: true
+          working-directory: hello
+      - run: test "${{ steps.rattle.outputs.result }}" = proved

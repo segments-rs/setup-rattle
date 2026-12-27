@@ -1,0 +1,17 @@
+#!/usr/bin/env rattle-script
+// ---rattle-script v1
+// dep base64 = "0.1.0"
+// lock base64 0.1.0 sha256:8c40bd800eaf51278503cf170ba24bc264c89e976cca3932b88eedc4d7cfa1ea codec/base64
+// ---
+// SPDX-FileCopyrightText: 2026 Andrii Co.
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// For this action's own test: a script with a segment from segments.rs, base64, locked by its hash. It encodes a word,
+// and fails unless the text has the right length.
+
+fn main() -> u8 {
+    let mut out = [0u8; 16];
+    match base64::encode(b"Rattle", &mut out, 0) {
+        Some(8) => 0,
+        _ => 1,
+    }
+}
