@@ -17,32 +17,39 @@ IMAGE_DIR=${RATTLE_IMAGE_DIR:-/opt/rattle}
 # The key's fingerprint, as https://segments.rs/keys shows it.
 RELEASE_FPR=E9544B154F39D88C08FA56B2A0414659C0DE5EA1
 
+# Which archives this runner can unpack, tried on samples, and rattle_debug: dist/lib/rattle-unpack.sh of the source.
+[ "${INPUT_DEBUG:-}" != true ] && [ "${RUNNER_DEBUG:-}" != 1 ] || export RATTLE_DEBUG=1
+# shellcheck source=/dev/null
+. "$here/rattle-unpack.sh"
+
 die() { echo "::error title=setup-rattle::$*"; exit 1; }
 output() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
-get() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused -o "$2" "$1"; }
+get() { rattle_run curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused -o "$2" "$1"; }
 
 file_of() {
     case $2 in
         proofs) echo "rattle-$1-x86_64-linux.tar.gz" ;;
         script) echo "rattle-$1-x86_64-linux-slim.tar.gz" ;;
+        zst-tools) echo "rattle-$1-x86_64-linux-tools.tar.zst" ;;
+        zst-proofs) echo "rattle-$1-x86_64-linux-proofs.tar.zst" ;;
     esac
 }
 listed() { awk -F '\t' -v v="$1" -v p="$2" '!/^#/ && $1 == v && $2 == p {print $3; exit}' "$here/releases.tsv"; }
 
-# The SHA-256 of a release that releases.tsv doesn't have: from its SHA256SUMS, if our key signed that.
-signed_sum() {
+# The SHA-256s of a release that releases.tsv doesn't have, "SHA-256  FILE" each: its SHA256SUMS, if our key signed that.
+signed_sums() {
     command -v gpgv >/dev/null || die "release $1 is newer than this action, and checking its signature needs gpgv: install gnupg, or use a newer version of the action"
-    local t status sum
+    local t status
     t=$(mktemp -d)
     get "$INPUT_MIRROR/$1/SHA256SUMS" "$t/SHA256SUMS" && get "$INPUT_MIRROR/$1/SHA256SUMS.asc" "$t/SHA256SUMS.asc" ||
         die "there is no release $1 at $INPUT_MIRROR"
     status=$(gpgv --status-fd 1 --keyring "$here/release.gpg" "$t/SHA256SUMS.asc" "$t/SHA256SUMS" 2>/dev/null) &&
         grep -q "^\[GNUPG:\] VALIDSIG .* $RELEASE_FPR\$" <<< "$status" ||
         die "release $1 isn't signed by Andrii Co.'s release key, $RELEASE_FPR"
-    sum=$(awk -v f="$2" '$2 == f || $2 == "*" f {print $1}' "$t/SHA256SUMS")
+    cat "$t/SHA256SUMS"
     rm -rf "$t"
-    echo "$sum"
 }
+sum_in() { awk -v f="$2" '$2 == f || $2 == "*" f {print $1}' <<< "$1"; }
 
 # A switch's value: true or false, in any case, and nothing else.
 switch() {
@@ -88,7 +95,7 @@ choose_profile() {
 
 plan() {
     local s
-    for s in prove check-scripts cache test allow-unproved recheck-library scripts-proved require-signature paranoid; do
+    for s in prove check-scripts cache test allow-unproved recheck-library scripts-proved require-signature paranoid debug; do
         local var=INPUT_${s//-/_}
         var=${var^^}
         switch "$s" "${!var:-false}"
@@ -131,14 +138,15 @@ plan() {
     fi
     [[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]] || die "'$version' isn't a release, such as 2026.12.17"
 
-    local file sum how
+    local file sum how sums= tools= proofs=
     file=$(file_of "$version" "$INPUT_PROFILE")
     sum=$(listed "$version" "$INPUT_PROFILE")
     how="its hash is in this action"
     if [ -z "$sum" ] && grep -q "^$version"$'\t' "$here/releases.tsv"; then
         die "release $version has no profile: $INPUT_PROFILE. Its small download, with rattle-script, came with the release after 2026.12.17."
     elif [ -z "$sum" ]; then
-        sum=$(signed_sum "$version" "$file") || { echo "$sum"; exit 1; }
+        sums=$(signed_sums "$version") || { echo "$sums"; exit 1; }
+        sum=$(sum_in "$sums" "$file")
         how="its hash is signed by $RELEASE_FPR"
     fi
     [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "release $version has no $file"
@@ -161,23 +169,78 @@ plan() {
         echo "Rattle $version is in this container's image already, at $IMAGE_DIR: nothing to download"
         return
     fi
-    output sha256 "$sum"
-    output url "$INPUT_MIRROR/$version/$file"
-    output archive "$RUNNER_TEMP/$file"
+    # The whole release comes twice, with the same files: as one .tar.gz, and as two .tar.zst of half the size.
+    local checked=$sum files="$sum $file"
+    if [ "$INPUT_PROFILE" = proofs ]; then
+        rattle_archive_probe
+        if [ -n "$sums" ]; then
+            tools=$(sum_in "$sums" "$(file_of "$version" zst-tools)")
+            proofs=$(sum_in "$sums" "$(file_of "$version" zst-proofs)")
+        else
+            tools=$(listed "$version" zst-tools)
+            proofs=$(listed "$version" zst-proofs)
+        fi
+        if [ -z "$tools" ] || [ -z "$proofs" ]; then
+            rattle_debug "chose .tar.gz: release $version has no .tar.zst"
+        elif [ "$RATTLE_ZST" != yes ]; then
+            echo "Taking the .tar.gz, since $RATTLE_ZST_WHY: with tar and zstd the download is half the size"
+        else
+            checked="$tools $proofs"
+            files="$tools $(file_of "$version" zst-tools) $proofs $(file_of "$version" zst-proofs)"
+            rattle_debug "chose the two .tar.zst"
+        fi
+    fi
+    output sha256 "$checked"
+    output release "$sum"
+    output files "$files"
+    output gz "$sum $file"
+    output url "$INPUT_MIRROR/$version"
+    output archive "$RUNNER_TEMP/setup-rattle-$version-$INPUT_PROFILE"
     output dir "$dir"
-    output key "setup-rattle-$version-$INPUT_PROFILE-${sum:0:16}"
+    output key "setup-rattle-$version-$INPUT_PROFILE-${checked:0:16}"
     # A self-hosted runner keeps its tools between jobs.
     if [ "$(cat "$dir.complete" 2>/dev/null)" = "$sum" ]; then
         output installed true
         echo "Rattle $version ($INPUT_PROFILE) is on this runner already"
     else
         output installed false
-        echo "Rattle $version ($INPUT_PROFILE): $file, sha256 $sum ($how)"
+        # shellcheck disable=SC2086
+        set -- $files
+        while [ $# -ge 2 ]; do
+            echo "Rattle $version ($INPUT_PROFILE): $2, sha256 $1 ($how)"
+            shift 2
+        done
         [ ! -f "$IMAGE_DIR/RELEASE" ] || echo "::notice title=setup-rattle::this container's image has $(cut -d' ' -f1 "$IMAGE_DIR/RELEASE"), not release $version with profile: $INPUT_PROFILE, so $version is downloaded"
     fi
 }
 
-is_right() { [ -f "$1" ] && [ "$(sha256sum < "$1" | cut -c1-64)" = "$RATTLE_SHA256" ]; }
+is_right() { [ -f "$1" ] && [ "$(sha256sum < "$1" | cut -c1-64)" = "$2" ]; }
+
+# fetch_and_unpack SHA-256 FILE..: every file into $RATTLE_ARCHIVE, from the cache or the mirror, and once all of them
+# have the right hashes, into $RATTLE_DIR. 1: one can't be had, or can't be unpacked. Other bytes end the job.
+fetch_and_unpack() {
+    local all=("$@") file format
+    mkdir -p "$RATTLE_ARCHIVE"
+    while [ $# -ge 2 ]; do
+        file=$RATTLE_ARCHIVE/$2
+        if is_right "$file" "$1"; then
+            echo "$2 came from the cache, and its hash is right"
+        else
+            [ ! -f "$file" ] || echo "::warning title=setup-rattle::the cached download has the wrong hash, so it is downloaded again"
+            get "$RATTLE_URL/$2" "$file" || { echo "can't download $RATTLE_URL/$2"; return 1; }
+            is_right "$file" "$1" || { rm -f "$file"; die "$RATTLE_URL/$2 doesn't have the SHA-256 $1, so it wasn't installed"; }
+        fi
+        shift 2
+    done
+    rm -rf "$RATTLE_DIR" "$RATTLE_DIR.complete"
+    mkdir -p "$RATTLE_DIR"
+    set -- "${all[@]}"
+    while [ $# -ge 2 ]; do
+        case $2 in *.zst) format=zst ;; *) format=gz ;; esac
+        rattle_run rattle_unpack "$format" "$RATTLE_DIR" < "$RATTLE_ARCHIVE/$2" || { echo "can't unpack $2"; return 1; }
+        shift 2
+    done
+}
 
 unpack() {
     local need=300
@@ -187,16 +250,15 @@ unpack() {
     free=$(df -Pm "$(dirname "$RATTLE_DIR")" | awk 'NR == 2 {print $4}')
     [ "$free" -ge "$need" ] || die "this runner has $free MB of free disk, and Rattle needs $need MB to install with profile: $RATTLE_PROFILE"
 
-    if is_right "$RATTLE_ARCHIVE"; then
-        echo "The download came from the cache, and its hash is right"
-    else
-        [ ! -f "$RATTLE_ARCHIVE" ] || echo "::warning title=setup-rattle::the cached download has the wrong hash, so it is downloaded again"
-        get "$RATTLE_URL" "$RATTLE_ARCHIVE" || die "can't download $RATTLE_URL"
-        is_right "$RATTLE_ARCHIVE" || { rm -f "$RATTLE_ARCHIVE"; die "$RATTLE_URL doesn't have the SHA-256 $RATTLE_SHA256, so it wasn't installed"; }
+    # shellcheck disable=SC2086
+    if ! fetch_and_unpack $RATTLE_FILES; then
+        [ "$RATTLE_FILES" != "$RATTLE_GZ_FILE" ] || die "can't install release $RATTLE_VERSION from $RATTLE_URL"
+        echo "::warning title=setup-rattle::the .tar.zst files didn't install, so the .tar.gz is taken"
+        # What is kept in the cache would be the .tar.zst's, by its key.
+        output fallback true
+        rm -rf "$RATTLE_ARCHIVE"
+        fetch_and_unpack $RATTLE_GZ_FILE || die "can't install release $RATTLE_VERSION from $RATTLE_URL"
     fi
-    rm -rf "$RATTLE_DIR" "$RATTLE_DIR.complete"
-    mkdir -p "$RATTLE_DIR"
-    tar -xzf "$RATTLE_ARCHIVE" -C "$RATTLE_DIR" --strip-components=1 || die "can't unpack the download"
     # The commands, by the names that install.sh gives them: Bazel 9.3.1 is rattle-bazel.
     mkdir "$RATTLE_DIR/path"
     local b
@@ -204,7 +266,7 @@ unpack() {
         [ ! -e "$RATTLE_DIR/bin/$b" ] || ln -s "../bin/$b" "$RATTLE_DIR/path/$b"
     done
     [ ! -e "$RATTLE_DIR/bin/bazel" ] || ln -s ../bin/bazel "$RATTLE_DIR/path/rattle-bazel"
-    echo "$RATTLE_SHA256" > "$RATTLE_DIR.complete"
+    echo "$RATTLE_RELEASE" > "$RATTLE_DIR.complete"
 }
 
 install() {
@@ -222,7 +284,7 @@ install() {
             echo "$RUNNER_TEMP/setup-rattle-path" >> "$GITHUB_PATH"
         fi
     else
-        [ "$(cat "$RATTLE_DIR.complete" 2>/dev/null)" = "$RATTLE_SHA256" ] || unpack
+        [ "$(cat "$RATTLE_DIR.complete" 2>/dev/null)" = "$RATTLE_RELEASE" ] || unpack
         echo "$RATTLE_DIR/path" >> "$GITHUB_PATH"
     fi
     echo "RATTLE_BUNDLE=$RATTLE_DIR" >> "$GITHUB_ENV"

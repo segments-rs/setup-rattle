@@ -69,9 +69,10 @@ input of `prove` or `check-scripts` given without its switch stops the job, rath
 | Name | Default | |
 |---|---|---|
 | `version` | the newest that this version of the action lists | The release, such as `2026.12.25` |
-| `profile` | `script` with only `check-scripts`, else `proofs` | `proofs`: the whole release, about 830 MB to download and 4.3 GB on disk. `script`: `rattle`, `rattle-try` and `rattle-script` only, about 60 MB to download. |
+| `profile` | `script` with only `check-scripts`, else `proofs` | `proofs`: the whole release, 4.3 GB on disk. It is about 860 MB to download, or 390 MB where `tar` and `zstd` work, as on GitHub's runners (releases after 2026.12.25). `script`: `rattle`, `rattle-try` and `rattle-script` only, about 60 MB to download. |
 | `cache` | `true` | Keep the download, and the other two actions' builds and proofs, in GitHub's cache |
 | `mirror` | `https://dist.segments.rs` | Where to download from |
+| `debug` | `false` | Say each step of the installation and how it ended. It is on too when a job is run again with debug logging. |
 | `prove` | `false` | Then prove and test the project, as prove-rattle does |
 | `targets` | `//...` | For `prove`: the Bazel targets |
 | `working-directory` | `.` | For `prove`: the project's folder, where its `MODULE.bazel` is |
@@ -123,7 +124,8 @@ To spend less on every run, whatever the runner:
 
 ## Outputs
 
-`version`, `path` (the release's folder), `sha256` (of the download), `compiler-sha256` (as
+`version`, `path` (the release's folder), `sha256` (of the download, or of its two files, with a space
+between them), `compiler-sha256` (as
 [segments.rs/rebuild](https://segments.rs/rebuild) lists it), `cache-hit` and `profile` (the one installed). With
 `prove`, also prove-rattle's `result`, `proved`, `unproved` and `axioms`; with `check-scripts`, check-rattle-scripts'
 `checked` and `failed`.

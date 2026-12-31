@@ -7,7 +7,7 @@ branding:
   icon: check-circle
   color: orange
 
-# The inputs after mirror are those of segments-rs/prove-rattle and segments-rs/check-rattle-scripts, with the same
+# The inputs after debug are those of segments-rs/prove-rattle and segments-rs/check-rattle-scripts, with the same
 # defaults and texts after "For prove." or "For check-scripts." (actions/publish.sh checks it). Their steps are this
 # action's own, from the same scripts, so one tag of this repository pins all of it.
 inputs:
@@ -23,6 +23,9 @@ inputs:
   mirror:
     description: Where the releases are, if not on dist.segments.rs. A mirror isn't trusted either.
     default: https://dist.segments.rs
+  debug:
+    description: Say each step of the installation and how it ended. It is on too when a job is run again with GitHub's debug logging.
+    default: "false"
   prove:
     description: Then prove and test the project, as segments-rs/prove-rattle does.
     default: "false"
@@ -95,7 +98,7 @@ outputs:
     description: The release's folder.
     value: ${{ steps.plan.outputs.dir }}
   sha256:
-    description: The SHA-256 that the download was checked against.
+    description: The SHA-256 that the download was checked against, or two, with a space between them, if it was the two .tar.zst files.
     value: ${{ steps.plan.outputs.sha256 }}
   compiler-sha256:
     description: The SHA-256 of the compiler, as https://segments.rs/rebuild lists it.
@@ -136,6 +139,7 @@ runs:
         INPUT_PROFILE: ${{ inputs.profile }}
         INPUT_MIRROR: ${{ inputs.mirror }}
         INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_DEBUG: ${{ inputs.debug }}
         INPUT_PROVE: ${{ inputs.prove }}
         INPUT_TARGETS: ${{ inputs.targets }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
@@ -173,14 +177,18 @@ runs:
       env:
         RATTLE_DIR: ${{ steps.plan.outputs.dir }}
         RATTLE_ARCHIVE: ${{ steps.plan.outputs.archive }}
-        RATTLE_SHA256: ${{ steps.plan.outputs.sha256 }}
+        RATTLE_VERSION: ${{ steps.plan.outputs.version }}
+        RATTLE_RELEASE: ${{ steps.plan.outputs.release }}
+        RATTLE_FILES: ${{ steps.plan.outputs.files }}
+        RATTLE_GZ_FILE: ${{ steps.plan.outputs.gz }}
         RATTLE_URL: ${{ steps.plan.outputs.url }}
+        INPUT_DEBUG: ${{ inputs.debug }}
         RATTLE_PROFILE: ${{ steps.plan.outputs.profile }}
         RATTLE_IMAGE: ${{ steps.plan.outputs.image }}
       run: bash "$GITHUB_ACTION_PATH/setup.sh" install
 
     - name: Keep the download in the cache
-      if: ${{ inputs.cache == 'true' && steps.plan.outputs.installed != 'true' && steps.restore.outputs.cache-hit != 'true' }}
+      if: ${{ inputs.cache == 'true' && steps.plan.outputs.installed != 'true' && steps.restore.outputs.cache-hit != 'true' && steps.install.outputs.fallback != 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.plan.outputs.archive }}
@@ -191,7 +199,7 @@ runs:
       shell: bash
       env:
         RATTLE_ARCHIVE: ${{ steps.plan.outputs.archive }}
-      run: rm -f -- "$RATTLE_ARCHIVE"
+      run: rm -rf -- "${RATTLE_ARCHIVE:?}"
 
     # prove: prove-rattle's steps (actions/prove-rattle/action.yml), from the same prove.sh.
     - name: Look at the project
